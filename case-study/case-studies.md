@@ -2,37 +2,72 @@
  
 This case study is written at pattern level. It contains no client names, code, or internal details.
  
----
+### Summary
+I took over technical ownership of an Open Banking platform for a UAE digital bank halfway through the programme, after the original Technical Lead and Delivery Head left. Over about a year and a half we integrated 9 partners, and consents grew from about 10 to about 1,000. Three things were mine: the payment idempotency design, the partner onboarding process, and the fix for a production session issue that hit about 80 to 90 customers.
  
-## Open Banking integrations for SME customers
+**Stack:** Java 17, Spring Boot, Spring Cloud, Kafka, MongoDB, Keycloak, Kubernetes and Helm, Azure CI/CD, Datadog, ELK.
  
 ### The problem
-Small businesses that bank with a UAE digital bank often use a separate accounting platform. Their accountants download bank statements by hand and upload them, again and again. We built a bank-side Open Banking platform, under Central Bank of the UAE (CBUAE) guidelines, so approved third-party platforms (TPPs) could get account data directly. The business owner consents once to an account, and after that the TPP calls our APIs on their behalf. No daily downloads, no manual uploads.
+Small businesses that bank with this bank often keep their books in a separate accounting platform, and their accountants upload bank statements by hand. We built a bank-side platform, under Central Bank of the UAE (CBUAE) guidelines, so approved third-party platforms (TPPs) could pull account data directly. The business owner gives consent once, and from then on the TPP calls our APIs on their behalf.
  
 ### Architecture
-A single API gateway routes each request to one of three services: consent, account information, or payments. Keycloak validates tokens. A webhook service pushes events back to the TPP. MongoDB stores consents, account data, and payment data, and the account and payment services call the bank's core systems. Services run on Kubernetes, deployed with Helm. Datadog covers metrics, ELK covers logs, and alerts reach the on-call engineer in Slack.
+The platform is Spring Boot microservices on Kubernetes, deployed with Helm through an Azure CI/CD pipeline. An API gateway handles routing and rate limiting and passes each request to the consent, account information, or payment service. Keycloak validates tokens, MongoDB holds consents, account data, and payments, and a webhook service sends events to TPPs. For monitoring we used Datadog, ELK with Kibana, and Slack alerts.
  
-### Technical design
-**Authentication and consent.** The consent screen is bank-hosted and uses the OAuth 2.0 authorization code flow with PKCE. Access tokens last about 180 seconds; refresh tokens last 365 days.
+```
+ TPP
+  |  HTTPS + token
+  v
+ API GATEWAY <---------> KEYCLOAK
+  |
+  +--> Consent service ---+
+  +--> Account service ---+--> MongoDB
+  +--> Payment service ---+
+            |
+            +--> Core banking
+            +--> Webhook service --> TPP
+```
  
-**TPP authentication.** TPPs authenticate with client credentials, mutual TLS, and signed JWTs.
+### What I led
+Originally we created each TPP's client ID and secret by hand in the Keycloak dashboard. That doesn't scale, so I moved it to the Keycloak API behind a Postman collection, open only to the bank's internal team inside its own network. The same collection assigns scopes. I also wrote a reusable onboarding document. Every partner followed the same path: onboard on the sandbox and test our APIs, then get production access once the client had approved and the bank and the TPP had signed their agreement.
  
-**Consent model.** A consent is active, expired, or revoked, and scopes are enforced on every API call. Consents live in MongoDB because they carry optional fields and don't fit a rigid schema.
+Then a production issue. Some TPP calls started failing with "session not active", because Keycloak had ended the session behind the refresh token. About 80 to 90 customers at one client were affected. I built a proof of concept and found that the `offline_access` scope fixed it. We tested in QA, then in the sandbox with the client, and only then went to production. That resolved it.
  
-**APIs.** Accounts, balances, transactions, and payments. Transaction history is paginated, and payment history can be filtered.
+### Design decisions
+Consent runs on a bank-hosted screen using the OAuth 2.0 authorization code flow with PKCE. Access tokens last about 180 seconds and refresh tokens 365 days, so an exposed token is only useful briefly, though it means more refreshes. TPPs connect over mutual TLS and also authenticate with client credentials and signed JWTs.
  
-**Webhooks.** TPPs get events they can't poll for, such as a failed payment. The same mechanism carries lending status updates ("application under process", "application approved") for the bank's Lending-as-a-Service product.
+We stored consents in MongoDB because they carry optional fields and don't fit a rigid schema. The cost is less enforcement from the database, so the services check consent state (active, expired, revoked) and scope on every call.
  
-### The hard parts
-**Consent expiry.** We started with one-month consents. They kept expiring, so customers re-approved constantly, which defeated the automation. Within the CBUAE guidelines we extended consent to 365 days, with a fresh approval after a year.
+For payments, I designed idempotency and the error codes into the API contract. A TPP that retries after a timeout never creates a second payment. We also handled core banking being unavailable after a valid request.
  
-**A session that ended early.** The Keycloak session behind the 365-day refresh token expired sooner than expected. I built a proof of concept and read the Keycloak documentation closely, and found the fix: adding the `offline_access` scope.
+```
+TPP sends payment
+(token + idempotency key)
+        |
+        v
+Gateway validates token, checks scope
+        |
+        v
+Duplicate key?
+  yes --> return original result
+  no
+        |
+        v
+Payment service --> core banking
+        |                |
+        | ok             | unavailable
+        v                v
+ result to TPP     clear error code
+        |
+        v
+Webhook event to TPP
+```
  
-**Data protection.** The guidelines require personal and TPP data to stay inside the bank's environment. That shaped where services ran and what each API could return.
+Services talk to each other through Kafka, and the webhook service tells TPPs about failed payments and lending status changes. The trade-off is eventual consistency: the TPP finds out the final status by event.
  
-### The result
-It took about a year and a half to build. We shipped it and integrated 9 partners.
+I set the logging approach: every create, update, and delete is logged, with a line before and after each core banking call, so we could see where a request stopped. Together with better error handling, that cut incident resolution time by about 50%. After one production issue we also tuned thread pool sizes.
  
-### What I took from it
-In a regulated product, the rules are part of the design. And when a platform behaves oddly, a small proof of concept plus the official docs beats guessing.
+Patterns we used: API gateway, repository, strategy (payment types and lending products), builder and DTO mapping, circuit breaker with retry, publish-subscribe, and idempotent receiver.
+ 
+### Results
+Consents grew from about 10 to about 1,000, and account transaction history calls from around 50 to 4,000-5,000 a day. Personal and TPP data stayed inside the bank's environment, as the guidelines require. I also mentored junior developers through code reviews.
  
